@@ -1,0 +1,18 @@
+{
+  "tan5": {
+    "password": "01058df46a6428a0de3796e660e9ff6df4d1f86061d16a92c088a5925ac07977",
+    "is_admin": false,
+    "credits": 16,
+    "guilds": [
+      {
+        "guild_id": "3104804187",
+        "clan_id": "3104804187",
+        "group_id": "3104804187",
+        "count": 4,
+        "region": "BD",
+        "at": 1797067950.86905
+      }
+    ],
+    "created": 1797067836.0464704
+  }
+}
