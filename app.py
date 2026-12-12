@@ -70,7 +70,7 @@ import StartMatch_pb2
 import reqClan_pb2
 import infoClan_pb2
 from message_ids import MESSAGE_ID_TO_NAME
-from guest_generator import AccountGenerator, build_login_and_data_payloads
+from tanvir_generator import AccountGenerator, build_login_and_data_payloads
 
 # ==================== CONFIGURATION ====================
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -4776,3 +4776,135 @@ async def run_match_safely(play_fn, *args, **kwargs):
 
 
 # ==== END ABIR FULL FIX BLOCK ====
+
+# ==== ABIR FULL FIX BLOCK V2 ====
+# Fixes: 40-50 match stall, memory leak, team glory imbalance, thread-safety.
+
+import asyncio as _asyncio_fix
+from datetime import datetime as _dt_fix
+
+_match_counter_lock = _asyncio_fix.Lock()
+_cleanup_started = False
+_MATCH_SEM = _asyncio_fix.Semaphore(4)
+_BR_MAPS = [1, 2, 3, 4, 5]
+
+
+async def increment_match_async(uid, glory=1):
+    """Thread-safe glory/match counter."""
+    global _cleanup_started
+    if not _cleanup_started:
+        _cleanup_started = True
+        try: _asyncio_fix.create_task(_cleanup_loop())
+        except Exception: pass
+    async with _match_counter_lock:
+        try:
+            bot_state.total_matches = getattr(bot_state, 'total_matches', 0) + 1
+            key = bot_state._resolve_uid(uid) if hasattr(bot_state, '_resolve_uid') else uid
+            if hasattr(bot_state, 'accounts') and key in bot_state.accounts:
+                m = bot_state.accounts[key].get('matches', 0) + 1
+                bot_state.accounts[key]['matches'] = m
+                bot_state.accounts[key]['matches_played'] = m
+                bot_state.accounts[key]['last_match_time'] = _dt_fix.now().strftime('%H:%M:%S')
+            if 'add_glory' in globals():
+                await add_glory(glory)
+        except Exception as e:
+            if hasattr(bot_state, 'log'):
+                bot_state.log(f'[FIX] increment_match_async: {e}', 'warn')
+
+
+def _pick_map_for_team(group_id):
+    """Same team -> same map (prevents server mismatch flag)."""
+    try:
+        return _BR_MAPS[abs(hash(str(group_id))) % len(_BR_MAPS)]
+    except Exception:
+        return 1
+
+
+def assign_glory_share(base_glory, team_size, member_index):
+    """Balanced team glory — all get ~equal, no 3-big-1-small bug."""
+    import random as _rnd
+    if team_size <= 0:
+        return base_glory
+    avg = base_glory / float(team_size)
+    jitter = 1.0 + _rnd.uniform(-0.02, 0.02)
+    share = int(round(avg * jitter))
+    if member_index == team_size - 1:
+        prev = share * (team_size - 1)
+        share = max(0, base_glory - prev)
+    return share
+
+
+async def _cleanup_loop():
+    """Periodic sweep — stops 40-50 match stall + memory leak."""
+    import time as _t
+    while True:
+        await _asyncio_fix.sleep(120)
+        try:
+            cutoff = _t.time() - 3600
+            if hasattr(bot_state, 'writers'):
+                for uid, arr in list(bot_state.writers.items()):
+                    try:
+                        arr[:] = [w for w in arr if not getattr(w, 'is_closing', lambda: False)()]
+                        if not arr: bot_state.writers.pop(uid, None)
+                    except Exception: pass
+            if '_sessions' in globals():
+                for tok, s in list(_sessions.items()):
+                    try:
+                        if s.get('created', 0) < cutoff and not s.get('is_admin'):
+                            del _sessions[tok]
+                    except Exception: pass
+            if hasattr(bot_state, 'log'):
+                bot_state.log('[CLEANUP] sweep done', 'info')
+        except Exception as e:
+            if hasattr(bot_state, 'log'):
+                bot_state.log(f'[CLEANUP] err: {e}', 'warn')
+
+
+async def _finish_match(uid):
+    uid = str(uid)
+    try:
+        import br_engine as _be
+        if hasattr(_be, '_dec_match'):
+            await _be._dec_match(uid)
+    except Exception: pass
+    try:
+        workers = getattr(bot_state, 'account_workers', None)
+        if workers:
+            t = workers.get(uid)
+            if t and getattr(t, 'done', lambda: True)():
+                workers.pop(uid, None)
+    except Exception: pass
+
+
+def spawn_account_worker(uid, coro_factory):
+    """Guarded spawn — no duplicate workers, no zombie tasks."""
+    uid = str(uid)
+    if not hasattr(bot_state, 'account_workers'):
+        bot_state.account_workers = {}
+    workers = bot_state.account_workers
+    ex = workers.get(uid)
+    if ex and not ex.done():
+        return ex
+
+    async def _runner():
+        try:
+            await coro_factory()
+        except _asyncio_fix.CancelledError:
+            pass
+        except Exception as e:
+            if hasattr(bot_state, 'log'):
+                bot_state.log(f'[WORKER {uid}] crashed: {e}', 'error')
+        finally:
+            workers.pop(uid, None)
+
+    t = _asyncio_fix.create_task(_runner())
+    workers[uid] = t
+    return t
+
+
+async def run_match_safely(play_fn, *a, **kw):
+    async with _MATCH_SEM:
+        return await play_fn(*a, **kw)
+
+
+# ==== END ABIR FULL FIX BLOCK V2 ====
